@@ -754,7 +754,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
         const uint64_t now=hwTs?hwTs:mach_absolute_time();
         if(gopVsyncPll)vsyncPllAnchor=now;
-        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
+        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}
         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
             const unsigned effHz=nativeLegacyEffectiveHz(vsyncHz);
             const unsigned div=(effHz && effHz<vsyncHz)?(vsyncHz/effHz):1u;
