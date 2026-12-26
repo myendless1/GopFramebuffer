@@ -391,6 +391,21 @@ extern "C" bool native_legacy_set_refresh_properties(void *display);
 extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void flush_dcache64(addr64_t addr,unsigned count,int phys);
+extern "C" volatile uint32_t sheng_power_mode __attribute__((weak_import));
+static volatile uint32_t gRefreshCapMode = 0u;   // 0=auto(follow power_mode: LPM->60Hz), 60=60Hz, 120=120Hz
+static volatile uint32_t gVblankDivPhase = 0u;
+static volatile uint32_t gActiveTimingHz = 0u;   // 0=unset(nominal), 60 or 120 from setDigitalOutMode
+static inline unsigned nativeLegacyEffectiveHz(unsigned nominalHz) {
+    if(nominalHz<=60u || nominalHz>240u)return nominalHz;
+    const uint32_t cap=__atomic_load_n(&gRefreshCapMode,__ATOMIC_ACQUIRE);
+    if(cap==60u && nominalHz>=120u)return nominalHz/2u;
+    if(cap==120u)return nominalHz;
+    const uint32_t modeHz=__atomic_load_n(&gActiveTimingHz,__ATOMIC_ACQUIRE);
+    const uint32_t pm=(&sheng_power_mode!=nullptr)?__atomic_load_n(&sheng_power_mode,__ATOMIC_ACQUIRE):0u;
+    const bool want60=(modeHz>0u && modeHz<=60u) || (pm==1u);
+    if(want60 && nominalHz>=120u)return nominalHz/2u;
+    return nominalHz;
+}
 // 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
 // either way (no compression is implemented), so the bytes are the same.
 static inline bool nativeBgra(uint32_t format,uint32_t planes) {
@@ -455,7 +470,7 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t dep
 // IOAVElement: its ID (u64) and score (u32); the byte after the score marks an invalid score (IOAVElement::init clears the ID,
 // copyProperties reads all three, hasValidScore tests the byte, 26C5035r).
 static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
-static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
+static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000,kDisplayTimingID60=1001;
 #endif
 static const NativeDpuBackendOps *gDpuBackendOps=nullptr;
 extern "C" volatile uint64_t native_legacy_relbuf_notified=0;
@@ -464,6 +479,8 @@ extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,ui
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
 static IOLock *gSnapshotLock=nullptr;
+static NativeLegacyDisplay *gPrimaryDisplay=nullptr;
+static IOLock *gPrimaryDisplayLock=nullptr;
 extern "C" void native_legacy_direct_snapshot(void);
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
@@ -739,13 +756,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(gopVsyncPll)vsyncPllAnchor=now;
         if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
-            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
-            native_legacy_vsync_observed(1,vsyncHz);
-            vsyncNext=now+vsyncInterval;
-            // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
-            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
-            vsyncTimer->wakeAtTime(now+wd);
-            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+            const unsigned effHz=nativeLegacyEffectiveHz(vsyncHz);
+            const unsigned div=(effHz && effHz<vsyncHz)?(vsyncHz/effHz):1u;
+            const uint64_t effInterval=vsyncInterval*div;
+            const uint64_t wdNs=(div>1u)?45000000ull:25000000ull;
+            const uint32_t phase=__atomic_fetch_add(&gVblankDivPhase,1u,__ATOMIC_RELAXED);
+            if(div<=1u || (phase%div)==0u) {
+                native_legacy_vsync_notify(this,now,mach_continuous_time(),effInterval);
+                native_legacy_vsync_observed(1,effHz);
+                vsyncNext=now+effInterval;
+                // Keep software timer strictly as a watchdog fallback while HW VBlank drives vsync.
+                uint64_t wd=0;nanoseconds_to_absolutetime(wdNs,&wd);
+                vsyncTimer->wakeAtTime(now+wd);
+                if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+            } else {
+                uint64_t wd=0;nanoseconds_to_absolutetime(wdNs,&wd);
+                vsyncTimer->wakeAtTime(now+wd);
+            }
         } else if(vsyncArmed && !vsyncWanted()) {
             vsyncArmed=false;
             if(vsyncTimer)vsyncTimer->cancelTimeout();
@@ -1550,24 +1577,27 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!vsyncTimer)return;
         if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
         const uint64_t now=mach_absolute_time();
-        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
-        native_legacy_vsync_observed(1,vsyncHz);
-        vsyncNext+=vsyncInterval;
-        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
-        if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
-           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
-            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
-            if(rem<=vsyncInterval/2) {
+        const unsigned effHz=nativeLegacyEffectiveHz(vsyncHz);
+        const unsigned div=(effHz && effHz<vsyncHz)?(vsyncHz/effHz):1u;
+        const uint64_t effInterval=vsyncInterval*div;
+        native_legacy_vsync_notify(this,now,mach_continuous_time(),effInterval);
+        native_legacy_vsync_observed(1,effHz);
+        vsyncNext+=effInterval;
+        if(vsyncNext<=now){vsyncNext=now+effInterval;native_legacy_vsync_observed(3,effHz);}
+        if(gopVsyncPll && effInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
+           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=effInterval*16ull && vsyncNext>vsyncPllAnchor) {
+            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%effInterval;
+            if(rem<=effInterval/2) {
                 uint64_t step=rem/2;
                 if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;
-                const uint64_t minNext=now+vsyncInterval/2;
+                const uint64_t minNext=now+effInterval/2;
                 if(vsyncNext>minNext) {
                     const uint64_t avail=vsyncNext-minNext;
                     if(step>avail)step=avail;
                     vsyncNext-=step;
                 }
             } else {
-                uint64_t step=(vsyncInterval-rem)/2;
+                uint64_t step=(effInterval-rem)/2;
                 if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;
                 vsyncNext+=step;
             }
@@ -1628,8 +1658,34 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void refreshPolicyProperties() {
+        auto action=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+            auto *d=static_cast<NativeLegacyDisplay *>(owner);
+            const unsigned nominalHz=native_legacy_refresh_hz();
+            if(d->primary && nominalHz>60u && nominalHz<=240u) {
+                native_legacy_set_refresh_properties(d);
+            }
+            return kIOReturnSuccess;
+        };
+        if(IOWorkLoop *loop=getWorkLoop())loop->runAction(action,this);
+        else action(this,nullptr,nullptr,nullptr,nullptr);
+    }
+    void free() override {
+        if(IOLock *lock=__atomic_load_n(&gPrimaryDisplayLock,__ATOMIC_ACQUIRE)) {
+            IOLockLock(lock);
+            if(__atomic_load_n(&gPrimaryDisplay,__ATOMIC_ACQUIRE)==this)
+                __atomic_store_n(&gPrimaryDisplay,nullptr,__ATOMIC_RELEASE);
+            IOLockUnlock(lock);
+        }
+        stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();
+    }
     void stop(IOService *provider) override {
+        if(IOLock *lock=__atomic_load_n(&gPrimaryDisplayLock,__ATOMIC_ACQUIRE)) {
+            IOLockLock(lock);
+            if(__atomic_load_n(&gPrimaryDisplay,__ATOMIC_ACQUIRE)==this)
+                __atomic_store_n(&gPrimaryDisplay,nullptr,__ATOMIC_RELEASE);
+            IOLockUnlock(lock);
+        }
         stopVsync();
         transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
         gpuRequest=nullptr;gpuRetired=false;
@@ -1707,7 +1763,23 @@ public:
         gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
         gopTimedPresent=(tpMode!=0);
-        startVsync();startDirect();return true;
+        startVsync();startDirect();
+        if(primary) {
+            if(!__atomic_load_n(&gPrimaryDisplayLock,__ATOMIC_ACQUIRE)) {
+                IOLock *fresh=IOLockAlloc();
+                IOLock *expected=nullptr;
+                if(!__atomic_compare_exchange_n(&gPrimaryDisplayLock,&expected,fresh,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE) && fresh)
+                    IOLockFree(fresh);
+            }
+            if(IOLock *lock=__atomic_load_n(&gPrimaryDisplayLock,__ATOMIC_ACQUIRE)) {
+                IOLockLock(lock);
+                __atomic_store_n(&gPrimaryDisplay,this,__ATOMIC_RELEASE);
+                IOLockUnlock(lock);
+            }
+            if(vsyncHz>60u && vsyncHz<=240u && nativeLegacyEffectiveHz(vsyncHz)!=vsyncHz)
+                refreshPolicyProperties();
+        }
+        return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
@@ -1783,8 +1855,9 @@ public:
     // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
-        unsigned hz=native_legacy_refresh_hz();
-        if(hz<=60 || hz>240)return true;
+        unsigned nominalHz=native_legacy_refresh_hz();
+        if(nominalHz<=60 || nominalHz>240)return true;
+        unsigned hz=nativeLegacyEffectiveHz(nominalHz);
         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
         const uint64_t interval=(1ull<<32)/hz;
         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
@@ -2468,21 +2541,38 @@ public:
         word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
         word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
         OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
+        OSObject *timing60=nullptr;
+        if(hz>60u) {
+            uint8_t timingData60[80]={};
+            memcpy(timingData60,timingData,sizeof(timingData60));
+            const uint32_t hz60=60u;
+            const uint32_t rate60=hz60<<16;
+            const uint32_t pclk60=(uint32_t)((uint64_t)hTotal*vTotal*hz60);
+            memcpy(timingData60+56,&rate60,4);
+            memcpy(timingData60+68,&pclk60,4);
+            timing60=native_legacy_ioav_timing(timingData60,2,4);
+        }
         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
-        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);
+        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(hz>60u?2:1),*timingColors=OSArray::withCapacity(1);
         bool done=false;
         do {
-            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
+            if(!timing || (hz>60u && !timing60) || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
                !colors || !timings || !timingColors)break;
-            auto ident=[](OSObject *element,uint64_t id){
-                auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;
+            auto ident=[](OSObject *element,uint64_t id,uint32_t score){
+                auto base=reinterpret_cast<uint8_t *>(element);
                 memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);
             };
-            ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
+            ident(color,kDisplayColorID,(uint32_t)kDisplayColorID);
+            ident(timing,kDisplayTimingID,hz>60u?200000u:(uint32_t)kDisplayTimingID);
             if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
             native_legacy_ioav_timing_colors(timing,timingColors);
+            if(timing60) {
+                ident(timing60,kDisplayTimingID60,100000u);
+                native_legacy_ioav_timing_colors(timing60,timingColors);
+                if(!timings->setObject(timing60))break;
+            }
             if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
                !putString(product,"ProductName","UniXNU Display"))break;
             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
@@ -2509,7 +2599,7 @@ public:
         } while(false);
         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
         OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
-        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
+        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing60);OSSafeReleaseNULL(timing);
         return done;
     }
     // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
@@ -2624,9 +2714,15 @@ public:
     // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
     uint32_t colorRemapMode=0;
     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
-        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
+        const unsigned nominalHz=native_legacy_refresh_hz();
+        const bool allow60=(nominalHz>60u && nominalHz<=240u && timingID==kDisplayTimingID60);
+        if(colorID!=kDisplayColorID || (timingID!=kDisplayTimingID && !allow60))return kIOReturnBadArgument;
+        const unsigned modeHz=allow60?60u:(nominalHz?nominalHz:60u);
+        __atomic_store_n(&gActiveTimingHz,modeHz,__ATOMIC_RELEASE);
+        __atomic_store_n(&gVblankDivPhase,0u,__ATOMIC_RELEASE);
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
+        if(primary && nominalHz>60u && nominalHz<=240u)native_legacy_set_refresh_properties(this);
         return kIOReturnSuccess;
     }
     IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
@@ -2701,3 +2797,23 @@ extern "C" void native_legacy_direct_snapshot(void) {
 }
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
+extern "C" void native_legacy_refresh_policy_refresh(void) {
+    IOLock *lock=__atomic_load_n(&gPrimaryDisplayLock,__ATOMIC_ACQUIRE);
+    if(!lock)return;
+    IOLockLock(lock);
+    NativeLegacyDisplay *d=__atomic_load_n(&gPrimaryDisplay,__ATOMIC_ACQUIRE);
+    if(d)d->retain();
+    IOLockUnlock(lock);
+    if(d) {
+        d->refreshPolicyProperties();
+        d->release();
+    }
+}
+extern "C" int native_legacy_refresh_cap_control(int set,int value) {
+    if(!set)return (int)__atomic_load_n(&gRefreshCapMode,__ATOMIC_ACQUIRE);
+    if(value!=0 && value!=60 && value!=120)return -2;
+    __atomic_store_n(&gRefreshCapMode,(uint32_t)value,__ATOMIC_RELEASE);
+    __atomic_store_n(&gVblankDivPhase,0u,__ATOMIC_RELEASE);
+    native_legacy_refresh_policy_refresh();
+    return 0;
+}
