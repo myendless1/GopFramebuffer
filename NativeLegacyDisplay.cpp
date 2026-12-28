@@ -1785,10 +1785,11 @@ public:
     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
     // scaler, which does not exist here (backboardd aborts: "Failed to create IOSurfaceAccelerator"). This display scans out one layer.
     void publishOneLayer() {
-        OSDictionary *layers=OSDictionary::withCapacity(1);
+        OSDictionary *layers=OSDictionary::withCapacity(2);
         OSNumber *count=OSNumber::withNumber(1ULL,32);
-        if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);
-        OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+        OSNumber *full=OSNumber::withNumber(1ULL,32);
+        if(layers && count && full && layers->setObject("MaxNumLayers",count) && layers->setObject("FullFrameRequired",full))setProperty("IOMFBNumLayers",layers);
+        OSSafeReleaseNULL(full);OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
     }
     bool startDisplay(IOService *provider) {
         if(!IOMobileFramebufferLegacy::start(provider))return false;
@@ -2594,8 +2595,14 @@ public:
                !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
                !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
             if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
+            // This framebuffer has no hardware rotation or flip: advertise that truthfully so WindowServer
+            // rotates the compositor's full-frame output in software and keeps the native panel timing.
+            // Without these, SLSSetDisplayRotation switches the display to an unsupported rotated mode,
+            // swap validation rejects the new dimensions and the panel falls back to the boot framebuffer.
             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
-                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
+                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&
+                 setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&
+                 setProperty("IOMFBDisableFlip",kOSBooleanTrue);
         } while(false);
         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
         OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
