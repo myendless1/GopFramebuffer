@@ -47,6 +47,7 @@ kick_host = (
 
 harness = r'''
 #include "NativeLegacyRequest.h"
+#include "NativeDpuBackend.h"
 #include "NativeGOPWire.h"
 #include "NativeSnapshotPin.h"
 #include <cassert>
@@ -151,13 +152,11 @@ static uint32_t native_legacy_formats[10];
 static uint32_t native_legacy_swapstat[16];
 static uint32_t native_legacy_direct[14];
 static uint32_t native_legacy_panel_off;
-static uint64_t native_legacy_center_half[2];
-static uint64_t native_legacy_early_retires;
 static bool gPanelBlanked = false;
-static void sheng_display_standby_notify(bool) {}
-static void sheng_display_standby_wait_awake(void) {}
 static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
 
+static uint64_t native_legacy_center_half[2];
+static uint64_t native_legacy_early_retires;
 static struct Counters {
     unsigned validateCalls = 0, lastReason = 99;
     bool lastAccepted = false;
@@ -224,9 +223,35 @@ struct Display {
     uint32_t dispW = 3048, dispH = 2032;
     IOMemoryMap *bootMapping = nullptr;
     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
-    bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, gpuRetired = false;
-    bool timedKickDeferred = false;
+    bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, gpuBypassNext = false, gpuRetired = false;
+    bool gpuPrevShadowValid = false;
+    bool timedKickDeferred = false, panelPowerOff = false, standbyRequested = false, sleeping = false, mmioReady = true;
     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
+    void *gpuPresenter = nullptr;
+    bool logicalPmReady() const { return logicalPM; }
+    bool hasActiveGpuPresenter() const { return gpuPresenter != nullptr; }
+    bool takeConfirmedDeferred(const OriginalLegacySwapRequest *, uint64_t *) { return false; }
+    void saveConfirmedDeferred(const OriginalLegacySwapRequest *, uint64_t) {}
+    enum class WakeStatus : uint8_t { Ready, Deferred, Failed };
+    WakeStatus nextWakeStatus = WakeStatus::Ready;
+    unsigned wakeCalls = 0, wakePollArms = 0, blankIntentCalls = 0, standbyIfBlankedCalls = 0;
+    bool lastBlankIntent = false;
+    bool systemSleepingNow() const { return sleeping; }
+    bool displayMmioReady() const { return mmioReady && !sleeping && !panelPowerOff && !standbyRequested; }
+    bool armWakePoll() { ++wakePollArms; return true; }
+    WakeStatus waitDisplayAwake() { ++wakeCalls; return nextWakeStatus; }
+    bool publishValidationBlankIntent(bool blank, bool hasBlankIntent = true,
+                                      const OriginalLegacySwapRequest *storeReq = nullptr,
+                                      const void * = nullptr) {
+        if (hasBlankIntent) {
+            ++blankIntentCalls; lastBlankIntent = blank;
+            gPanelBlanked = blank;
+            native_legacy_panel_off = (blank || panelPowerOff) ? 1u : 0u;
+        }
+        if (storeReq) addValidated(storeReq);
+        return true;
+    }
+    void notifyStandbyIfStillBlanked(const OriginalLegacySwapRequest *) { ++standbyIfBlankedCalls; }
     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
     uint32_t stagedStride = 0;
     const OriginalLegacySwapRequest *validated[8] = {};
@@ -234,6 +259,7 @@ struct Display {
     const OriginalLegacySwapRequest *pendingReq = nullptr;
     const OriginalLegacySwapRequest *nextUntaken = nullptr;
     const OriginalLegacySwapRequest *latchRequest = nullptr;
+    const OriginalLegacySwapRequest *fenceFor = nullptr;
     const OriginalLegacySwapRequest *stagedRequest = nullptr;
     const OriginalLegacySwapRequest *gpuRequest = nullptr;
     uint64_t gpuTraceRequest = 0, gpuLength = 0, latchStart = 0, obsValidatedUs = 0;
@@ -243,8 +269,9 @@ struct Display {
     bool stagedReady = false;
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; native_dpu::UbwcInfo ubwc; };
     DirectSlot directSlots[4] = {};
+    void *ml = nullptr;
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank = 0;
@@ -252,6 +279,8 @@ struct Display {
 
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     void handOffConsole() { ++handoffCalls; }
+    bool mlAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *) { return false; }
+    bool mlIsQueuedSwap(const OriginalLegacySwapRequest *) const { return false; }
     bool isValidated(const OriginalLegacySwapRequest *r) const {
         for (auto *e : validated) if (e && e == r) return true;
         return false;
@@ -272,14 +301,16 @@ struct Display {
     void noteScanTaken(const OriginalLegacySwapRequest *, const void *) {}
     int directSlot(OSObject *s, IOMemoryDescriptor *m) {
         ++gC.directSlotCalls;
-        directSlots[1] = {s, m, 0x10000000U};
+        directSlots[1] = {s, m, 0x10000000U, {}};
         return 1;
     }
     bool gpuWrote(const OriginalLegacySwapRequest *, const DirectSlot *, E1Snapshot *) {
         ++gC.gpuWroteCalls;
         return gC.gpuReady;
     }
-    void flip(uint32_t, uint32_t) { ++flipCalls; }
+    void flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; }
+    bool validateSwapMultiLayer(const OriginalLegacySwapRequest *) { return false; }
+    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *) { return false; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
@@ -541,6 +572,145 @@ int main() {
         d.transferred = false;
         d.removeValidated(&r1);
         d.pendingReq = nullptr;
+    }
+
+    /* === 6. Multi-layer single-layer fallback (ml != nullptr, kickOnceMultiLayer returns false):
+              MUST skip 1-layer directSlot/directSlots[0..3] path and still wait on gpuWrote! === */
+    {
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> buf(size_t(st * dispH), 0x22);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, dispW, dispH, st, buf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto req = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+        int fakeMl = 1;
+        d.ml = &fakeMl;
+        d.directBoot = false;
+        d.addValidated(&req);
+        d.pendingReq = &req;
+        gC = {};
+        gC.gpuReady = false;
+        d.kickOnce();
+        assert(gC.directSlotCalls == 0 && gC.gpuWroteCalls == 1 && d.transferred && gC.directToBootCalls == 0);
+        gC.gpuReady = true;
+        d.transferred = false;
+        d.kickOnce();
+        assert(gC.directSlotCalls == 0 && gC.gpuWroteCalls == 2 && gC.directToBootCalls == 1 && gC.finishCalls == 1);
+        d.ml = nullptr;
+        d.pendingReq = nullptr;
+    }
+
+    /* === 7. Single-layer validateSwap() rejects rotation (+0x268), uiEdgeMode > 1 (+0x214),
+              non-zero uiSoftEdgeCoverage (+0x258), and EDRCompensation.enable (+0x22d+8) while
+              accepting normal kern_SwapSetLayer defaults (uiEdgeMode=1, flagBit9=1, -0.0f). === */
+    {
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> buf(size_t(st * dispH), 0x33);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, dispW, dispH, st, buf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto reqOk = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+        const uint32_t edge1 = 1u, negZero = 0x80000000u;
+        std::memcpy(reqOk.raw + 0x214u, &edge1, 4);
+        std::memcpy(reqOk.raw + 0x258u, &negZero, 4);
+        reqOk.raw[0x229u] = 1u;
+        assert(d.validateSwap(&reqOk));
+        d.removeValidated(&reqOk);
+
+        auto reqRot = reqOk;
+        const uint32_t rot1 = 1u;
+        std::memcpy(reqRot.raw + 0x268u, &rot1, 4);
+        assert(!d.validateSwap(&reqRot) && gC.lastReason == 3);
+
+        auto reqEdge2 = reqOk;
+        const uint32_t edge2 = 2u;
+        std::memcpy(reqEdge2.raw + 0x214u, &edge2, 4);
+        assert(!d.validateSwap(&reqEdge2) && gC.lastReason == 3);
+
+        auto reqSoft = reqOk;
+        const uint32_t soft = 0xbf800000u; // -1.0f
+        std::memcpy(reqSoft.raw + 0x258u, &soft, 4);
+        assert(!d.validateSwap(&reqSoft) && gC.lastReason == 3);
+
+        auto reqEdr = reqOk;
+        reqEdr.raw[0x22du + 8u] = 1u;
+        assert(!d.validateSwap(&reqEdr) && gC.lastReason == 3);
+    }
+
+    /* === 8. PM standby/sleep guards & GOP copy protection in tryStageNext/kickOnce/validateSwap === */
+    {
+        const uint64_t st = uint64_t(dispW) * 4 + 128;
+        std::vector<unsigned char> buf(size_t(st * dispH), 0x44);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, dispW, dispH, st, buf.size(), 0x42475241U, 0);
+        const uint32_t full[4] = {0, 0, dispW, dispH};
+        auto req = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
+
+        // tryStageNext() refuses pre-staging while sleeping, powered off, in standby, or !mmioReady.
+        d.shownSlot = 0;
+        d.pendingSlot = -1;
+        d.latchRequest = &req;
+        d.nextUntaken = &req;
+        d.addValidated(&req);
+        d.stagedRequest = nullptr;
+        d.sleeping = true;
+        d.tryStageNext();
+        assert(d.stagedRequest == nullptr);
+        d.sleeping = false;
+        d.panelPowerOff = true;
+        d.tryStageNext();
+        assert(d.stagedRequest == nullptr);
+        d.panelPowerOff = false;
+        d.standbyRequested = true;
+        d.tryStageNext();
+        assert(d.stagedRequest == nullptr);
+        d.standbyRequested = false;
+        d.mmioReady = false;
+        d.tryStageNext();
+        assert(d.stagedRequest == nullptr);
+        d.mmioReady = true;
+        // Positive control (m7): once awake and ready, tryStageNext() succeeds!
+        d.tryStageNext();
+        assert(d.stagedRequest == &req);
+        d.stagedRequest = nullptr;
+        d.latchRequest = nullptr;
+        d.nextUntaken = nullptr;
+
+        // Direct kickOnce() defers cleanly on WakeStatus::Deferred (arms wake poll, zero flips).
+        d.pendingReq = &req;
+        d.transferred = false;
+        d.flipCalls = 0;
+        d.wakePollArms = 0;
+        d.nextWakeStatus = Display::WakeStatus::Deferred;
+        d.kickOnce();
+        assert(d.flipCalls == 0 && d.wakePollArms == 1 && !d.transferred);
+
+        // Fallback copy path defers writing bootMapping while gpuPresenter != nullptr!
+        const uint32_t halfDst[4] = {0, 0, dispW / 2, dispH / 2};
+        auto reqScaled = makeReq(&surf, dispW, dispH, full, halfDst, 1, 0, 0);
+        d.addValidated(&reqScaled);
+        d.pendingReq = &reqScaled;
+        d.nextWakeStatus = Display::WakeStatus::Ready;
+        int dummyPresenter = 1;
+        d.gpuPresenter = &dummyPresenter;
+        gC = {};
+        d.kickOnce();
+        assert(gC.directToBootCalls == 0 && gC.finishCalls == 0 && !d.transferred);
+        d.gpuPresenter = nullptr;
+
+        // Blank validation routes through publishValidationBlankIntent(true) and blank kick routes through notifyStandbyIfStillBlanked().
+        const uint32_t zeroRect[4] = {0, 0, 0, 0};
+        auto reqBlank = makeReq(nullptr, dispW, dispH, zeroRect, zeroRect, 0x80000001U, 0x80000001U, 0xff000000U);
+        d.blankIntentCalls = 0;
+        assert(d.validateSwap(&reqBlank) && d.blankIntentCalls == 1 && d.lastBlankIntent && gPanelBlanked);
+        d.pendingReq = &reqBlank;
+        d.directBoot = true;
+        d.standbyIfBlankedCalls = 0;
+        gC = {};
+        d.kickOnce();
+        assert(d.standbyIfBlankedCalls == 1 && gC.finishCalls == 1);
+        d.pendingReq = nullptr;
+        d.removeValidated(&reqBlank);
     }
 
     std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
