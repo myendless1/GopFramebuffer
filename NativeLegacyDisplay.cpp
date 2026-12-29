@@ -329,6 +329,37 @@ extern "C" {volatile uint32_t native_legacy_panel_off=0;}
 static bool gPanelBlanked=false;
 extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
 extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+extern "C" bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+extern "C" void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
+// Lock-free, non-sleeping RAII guard for raw MDP MMIO register accesses (UniXNU/GopFramebuffer#21).
+struct DisplayMmioGuard {
+    bool active=false;
+    bool pairedExit=false;
+    DisplayMmioGuard() {
+        if(&sheng_display_standby_mmio_enter && &sheng_display_standby_mmio_exit) {
+            if(sheng_display_standby_mmio_enter()) {
+                if(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated()) {
+                    sheng_display_standby_mmio_exit();
+                } else {
+                    active=true;
+                    pairedExit=true;
+                }
+            }
+        } else if(!(&sheng_display_standby_clocks_gated && sheng_display_standby_clocks_gated())) {
+            active=true;
+        }
+    }
+    DisplayMmioGuard(const DisplayMmioGuard &)=delete;
+    DisplayMmioGuard &operator=(const DisplayMmioGuard &)=delete;
+    bool entered() const { return active; }
+    void release() {
+        if(pairedExit && &sheng_display_standby_mmio_exit)sheng_display_standby_mmio_exit();
+        active=false;
+        pairedExit=false;
+    }
+    ~DisplayMmioGuard() { release(); }
+};
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -676,8 +707,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     const char *scanReach(int entry) const {
         if(entry<0 || entry>=int(kDirectSlots))return nullptr;
-        if(!directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)
-            return "VIG0 active IOVA scans the page";
+        if(!directBoot && mdp && directSlots[entry].iova) {
+            const DisplayMmioGuard mmioGuard;
+            if(mmioGuard.entered() && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)
+                return "VIG0 active IOVA scans the page";
+        }
         if(entry==shownSlot)return "shownSlot scans the page";
         if(entry==pendingSlot)return "pendingSlot armed for latch";
         if(entry==stagedSlot)return "stagedSlot pre-staged for flip";
@@ -971,11 +1005,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             // Never scan out compressed UBWC pixels on the linear fallback register path.
             return;
         }
-        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
-        __asm__ volatile("dsb sy" ::: "memory");
-        mdp[kCtlFlush/4]=0x3;
-        __asm__ volatile("dsb sy" ::: "memory");
-        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+        const DisplayMmioGuard mmioGuard;
+        if(mmioGuard.entered()) {
+            for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
+            __asm__ volatile("dsb sy" ::: "memory");
+            mdp[kCtlFlush/4]=0x3;
+            __asm__ volatile("dsb sy" ::: "memory");
+            if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+        }
     }
     static bool validUbwcCoverage(const native_dpu::UbwcInfo &u,uint32_t w,uint32_t h) {
         return u.active && u.totalBytes<=(64u<<20) && u.pixelOffset>=4096u && u.pixelOffset<u.totalBytes &&
@@ -1387,8 +1424,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!latchRequest)return;
         const uint64_t latchNow=mach_absolute_time();
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
-        const uint32_t flush=mdp[kCtlFlush/4];
-        bool pending=(flush&0x3)!=0;
+        uint32_t flush=0;
+        bool pending=true;
+        {
+            const DisplayMmioGuard mmioGuard;
+            if(mmioGuard.entered()) {
+                flush=mdp[kCtlFlush/4];
+                pending=(flush&0x3)!=0;
+            }
+        }
         if(backendActive) {
             if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
                 if(ops->pollLatched) {
