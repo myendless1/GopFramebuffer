@@ -588,6 +588,7 @@ public:
         int nextLayerState[native_dpu::kMaxLayers] = {};
         int valLayerState[native_dpu::kMaxLayers] = {};
         uint32_t curBackground = 0, nextBackground = 0, valBackground = 0;
+        bool needsWakeFrame = false;
     };
     MultiLayerState *ml = nullptr;
     struct E1Snapshot {} pendingE1;
