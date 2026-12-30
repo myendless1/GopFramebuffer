@@ -29,6 +29,13 @@ static constexpr uint32_t kFmtNv12Full  = 0x34323066U; // '420f' 8-bit NV12 full
 static constexpr uint32_t kFmtP010Video = 0x78343230U; // 'x420' 10-bit P010 video range
 static constexpr uint32_t kFmtP010Full  = 0x78663230U; // 'xf20' 10-bit P010 full range
 
+// A board built against an older copy of this header omits the optional bit.
+#define NATIVE_DPU_HAS_CURSOR_POSITION 1
+#define NATIVE_DPU_HAS_OPAQUE_RGB_BASE 1
+#define NATIVE_DPU_HAS_WAKE_COUNTERS 1
+#define NATIVE_DPU_HAS_DEDICATED_CURSOR 1
+#define NATIVE_DPU_HAS_VIDEO_CPU_STORE 1
+
 // Capability bits advertised by a registered DPU backend.
 enum CapBits : uint64_t {
     kCapMultiLayer     = 1ULL << 0,
@@ -44,6 +51,20 @@ enum CapBits : uint64_t {
     kCapDynamicRefresh    = 1ULL << 10,
     kCapVfpDcs            = 1ULL << 11,
     kCapDefaultMultiLayer = 1ULL << 12, // verified multi-layer backend: default dpu-layers to 4 (dpu-layers=1 opts out)
+    // ABI v2 presentWithBackground may receive fastFlip for a cursor move.
+    // The provider must revalidate all mappings and routing before reusing registers.
+    kCapCursorPosition = 1ULL << 13,
+    // An unscaled RGB layer zero covering the output hides the border
+    // regardless of pixel alpha. No ABI layout or callback change.
+    kCapOpaqueRgbBase = 1ULL << 14,
+    // Both scanout interfaces must advance before confirming a wake frame.
+    kCapWakeCounters = 1ULL << 15,
+    // Four ordered planes, with an independent topmost RGB cursor. In
+    // narrower modes cursor updates continue to use the shared second plane.
+    kCapDedicatedCursor = 1ULL << 16,
+    // A non-coherent video fetcher needs a CPU store to the point of
+    // coherency for updated linear planes. Does not replace producer fences.
+    kCapVideoCpuStore = 1ULL << 17,
 };
 
 // Fence query status codes returned by querySurfaceFences.
@@ -123,7 +144,7 @@ inline bool validateVideo(uint32_t format, const Geometry &g, const VideoPlane (
         if (p.element != sample || p.width < w || p.height < h || (p.row & 15ULL) ||
             (p.offset & 63ULL) || p.row > 65535ULL || w * sample > p.row ||
             p.offset < end || p.offset >= bytes || !p.size || p.size > bytes - p.offset ||
-            (h - 1ULL) * p.row + w * sample > p.size)
+            h * p.row > p.size)
             return false;
         end = p.offset + p.size;
     }
@@ -192,11 +213,30 @@ struct FetchLayout {
 
     bool matches(const FetchLayout &o) const
     {
+        return matchesLayout(o, kMaxLayers);
+    }
+
+    bool cursorMovedFrom(const FetchLayout &o, unsigned index = 1u) const
+    {
+        return (index == 1u || index == 3u) && active[0] && active[index] &&
+               !geom[index].scaled() && !ubwc[index].active && !video[index].enabled() &&
+               (geom[index].dx != o.geom[index].dx || geom[index].dy != o.geom[index].dy) &&
+               matchesLayout(o, index);
+    }
+
+private:
+    bool matchesLayout(const FetchLayout &o, unsigned moving) const
+    {
         if (background != o.background) return false;
         for (unsigned i = 0; i < kMaxLayers; ++i) {
             if (active[i] != o.active[i]) return false;
             if (!active[i]) continue;
-            if (stride[i] != o.stride[i] || !(geom[i] == o.geom[i]) ||
+            Geometry g = geom[i];
+            if (i == moving) {
+                g.dx = o.geom[i].dx;
+                g.dy = o.geom[i].dy;
+            }
+            if (stride[i] != o.stride[i] || !(g == o.geom[i]) ||
                 format[i] != o.format[i] || transfer[i] != o.transfer[i])
                 return false;
             const auto &u = ubwc[i], &v = o.ubwc[i];
@@ -208,7 +248,7 @@ struct FetchLayout {
             if (a.enabled() != b.enabled() ||
                 (a.enabled() && (a.yBase != b.yBase || a.uvBase != b.uvBase ||
                                  a.yPitch != b.yPitch || a.uvPitch != b.uvPitch ||
-                                 a.matrix != b.matrix || a.tenBit != b.tenBit ||
+                                 a.bytes != b.bytes || a.matrix != b.matrix || a.tenBit != b.tenBit ||
                                  a.fullRange != b.fullRange || a.transfer != b.transfer)))
                 return false;
         }
@@ -429,4 +469,6 @@ void native_dpu_unregister_backend(const NativeDpuBackendOps *ops) __attribute__
 const NativeDpuBackendOps *native_dpu_active_backend(void) __attribute__((weak_import));
 bool native_dpu_scanout_busy(uint64_t surfaceKey) __attribute__((weak_import));
 void native_dpu_scanout_released(void) __attribute__((weak_import));
+// Board-only hook. A zero sample cannot confirm a frame on either interface.
+uint64_t native_dpu_wake_counters(const NativeDpuBackendOps *ops);
 }
